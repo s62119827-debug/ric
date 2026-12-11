@@ -1,0 +1,103 @@
+# Render the Wolverine video on GitHub Actions straight from wolverine.zip (no extracting needed).
+# Repo layout:  wolverine.zip  (at the repo root)
+#               .github/workflows/render.yml  (this file)
+# Then: Actions tab -> "Render video" -> Run workflow. Download the "video" artifact when it finishes.
+name: Render video
+
+on:
+  workflow_dispatch:
+    inputs:
+      zip:
+        description: "Zip file in the repo"
+        required: true
+        default: "wolverine.zip"
+      res:
+        description: "Output height"
+        type: choice
+        options: ["1080", "720"]
+        default: "1080"
+      shards:
+        description: "Parallel render machines (1-20)"
+        required: true
+        default: "6"
+
+env:
+  ROOT: ${{ github.workspace }}/wolverine
+  P: ${{ github.workspace }}/wolverine/projects/wolverine
+  RES: ${{ inputs.res }}
+
+jobs:
+  prep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      shards: ${{ steps.m.outputs.shards }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unzip project
+        run: |
+          test -f "${{ inputs.zip }}" || { echo "::error::${{ inputs.zip }} not found at the repo root"; exit 1; }
+          unzip -q "${{ inputs.zip }}"
+          test -f "$P/story.json" || { echo "::error::projects/wolverine/story.json not found inside the zip"; exit 1; }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+      - run: python3 -m pip install -q -r "$ROOT/requirements.txt"
+      - name: Plan check
+        working-directory: wolverine
+        run: python3 -m engine plan "$P"
+      - id: m
+        run: |
+          n=$(( ${{ inputs.shards }} )); [ $n -lt 1 ] && n=1; [ $n -gt 20 ] && n=20
+          echo "shards=$(python3 -c "import json; print(json.dumps(list(range(1, $n + 1))))")" >> "$GITHUB_OUTPUT"
+
+  render:
+    needs: prep
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: true
+      matrix:
+        shard: ${{ fromJSON(needs.prep.outputs.shards) }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: unzip -q "${{ inputs.zip }}"
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+      - run: python3 -m pip install -q -r "$ROOT/requirements.txt"
+      - name: Render shard ${{ matrix.shard }}
+        working-directory: wolverine
+        run: python3 -m engine render "$P" --res "$RES" --shard ${{ matrix.shard }}/${{ strategy.job-total }}
+      - name: Pack segments
+        run: |
+          S=segs; [ "$RES" = "1080" ] || S=segs$RES
+          tar -cf "segs-${{ matrix.shard }}.tar" -C "$P/work" "$S"
+      - uses: actions/upload-artifact@v4
+        with: { name: "segs-${{ matrix.shard }}", path: "segs-${{ matrix.shard }}.tar", retention-days: 3 }
+
+  finish:
+    needs: render
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - run: unzip -q "${{ inputs.zip }}"
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+      - run: python3 -m pip install -q -r "$ROOT/requirements.txt"
+      - uses: actions/download-artifact@v4
+        with: { pattern: "segs-*", merge-multiple: true, path: segs-in }
+      - name: Join, mix sound and make the MP4
+        working-directory: wolverine
+        run: |
+          mkdir -p "$P/work"
+          for f in ../segs-in/*.tar; do tar -xf "$f" -C "$P/work"; done
+          python3 -m engine concat "$P" --res "$RES"
+          python3 -m engine audio "$P" --res "$RES"
+          python3 -m engine final "$P" --res "$RES"
+          ffprobe -v error -show_entries format=duration:stream=width,height -of compact "$P"/out/*.mp4
+      - uses: actions/upload-artifact@v4
+        with: { name: video, path: "${{ env.P }}/out/*.mp4" }
+        
